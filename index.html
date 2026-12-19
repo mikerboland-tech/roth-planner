@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-  <title>2026 Tax & Roth Conversion Estimator</title>
+  <title>Tax & Roth Conversion Estimator</title>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/react/18.2.0/umd/react.production.min.js"></script>
   <script src="https://cdnjs.cloudflare.com/ajax/libs/react-dom/18.2.0/umd/react-dom.production.min.js"></script>
   <style>
@@ -13,230 +13,30 @@
 </head>
 <body>
   <div id="root"></div>
+  <script src="engine.js"></script>
+  <script src="roth-math.js"></script>
   <script>
 const { useState, useMemo, useEffect } = React;
-// ─── 2026 Tax Constants ───────────────────────────────────────────────────────
-const STANDARD_DEDUCTION_SINGLE = 16100; // 2026 IRS Rev. Proc. 2025-32
-const OVER_65_EXTRA = 2050; // 2026 existing additional std deduction for 65+
-const OBBB_SENIOR_MAX = 6000; // OBBB new senior deduction (2025–2028)
-const OBBB_PHASEOUT_START = 75000; // Phases out above $75k MAGI (single)
-const OBBB_PHASEOUT_RATE = 0.06; // 6% reduction per dollar over threshold
-function calcOBBBDeduction(magi) {
-    if (magi <= OBBB_PHASEOUT_START)
-        return OBBB_SENIOR_MAX;
-    const reduction = (magi - OBBB_PHASEOUT_START) * OBBB_PHASEOUT_RATE;
-    return Math.max(0, OBBB_SENIOR_MAX - reduction);
-}
-// 2026 Single filer brackets — IRS Rev. Proc. 2025-32 (official)
-// OBBB applied extra 4% inflation adjustment to 10% and 12% brackets
-const BRACKETS = [
-    { rate: 0.10, floor: 0, ceiling: 12400 },
-    { rate: 0.12, floor: 12400, ceiling: 50400 },
-    { rate: 0.22, floor: 50400, ceiling: 105700 },
-    { rate: 0.24, floor: 105700, ceiling: 201775 },
-    { rate: 0.32, floor: 201775, ceiling: 256225 },
-    { rate: 0.35, floor: 256225, ceiling: 640600 },
-    { rate: 0.37, floor: 640600, ceiling: Infinity },
-];
-const BRACKET_CEILINGS = { 12: 50400, 22: 105700 };
-// IRS Uniform Lifetime Table (Pub. 590-B) — distribution periods by age
-const ULT = {
-    72: 27.4, 73: 26.5, 74: 25.5, 75: 24.6, 76: 23.7, 77: 22.9, 78: 22.0, 79: 21.1,
-    80: 20.2, 81: 19.4, 82: 18.5, 83: 17.7, 84: 16.8, 85: 16.0, 86: 15.2, 87: 14.4,
-    88: 13.7, 89: 12.9, 90: 12.2, 91: 11.5, 92: 10.8, 93: 10.1, 94: 9.5, 95: 8.9,
-    96: 8.4, 97: 7.8, 98: 7.3, 99: 6.8, 100: 6.4, 101: 6.0, 102: 5.6, 103: 5.2,
-    104: 4.9, 105: 4.6, 106: 4.3, 107: 4.1, 108: 3.9, 109: 3.7, 110: 3.5, 111: 3.4,
-    112: 3.3, 113: 3.1, 114: 3.0, 115: 2.9, 116: 2.8, 117: 2.7, 118: 2.5, 119: 2.3, 120: 2.0
+// All tax math lives in roth-math.js, on the Retirement Planner's engine.js.
+const { TAX_YEARS, rmdFor, calculate, convertible, bracketRoom, conversionLadder, bestConversion, estimatedTax } = RothMath;
+// Estimated payment due dates, moved off weekends and holidays.
+const DUE_DATES = {
+  2026: ["April 15, 2026", "June 15, 2026", "September 15, 2026", "January 15, 2027"],
+  2027: ["April 15, 2027", "June 15, 2027", "September 15, 2027", "January 18, 2028"],
 };
-function calcRMD(accountValue, age) {
-    var _a;
-    const av = parseFloat(String(accountValue).replace(/[^0-9.]/g, ""));
-    const a = parseInt(age);
-    if (!av || !a || a < 73) // SECURE 2.0: RMDs begin at age 73
-        return 0;
-    const divisor = (_a = ULT[Math.min(a, 120)]) !== null && _a !== void 0 ? _a : 2.0;
-    return av / divisor;
-}
-// Social Security provisional income thresholds (single)
-const SS_THRESH_50 = 25000;
-const SS_THRESH_85 = 34000;
+const DEFAULT_YEAR = Math.min(Math.max(new Date().getFullYear(), TAX_YEARS[0]), TAX_YEARS[TAX_YEARS.length - 1]);
 function fmt(n) {
     if (n === null || n === undefined || isNaN(n))
         return "$—";
     return new Intl.NumberFormat("en-US", { style: "currency", currency: "USD", maximumFractionDigits: 0 }).format(n);
 }
+const pct = (x, digits = 1) => `${(x * 100).toFixed(digits)}%`;
 function parseDollar(s) {
-    const n = parseFloat(s.replace(/[^0-9.]/g, ""));
+    const n = parseFloat(String(s).replace(/[^0-9.]/g, ""));
     return isNaN(n) ? 0 : n;
 }
-function calcTax(taxableIncome) {
-    if (taxableIncome <= 0)
-        return 0;
-    let tax = 0;
-    for (const b of BRACKETS) {
-        if (taxableIncome <= b.floor)
-            break;
-        const amount = Math.min(taxableIncome, b.ceiling) - b.floor;
-        tax += amount * b.rate;
-    }
-    return tax;
-}
-// ─── Alabama Tax Constants ────────────────────────────────────────────────────
-// Source: Alabama DOR, Form 40 (rates unchanged for 2026)
-const AL_BRACKETS = [
-    { rate: 0.02, floor: 0, ceiling: 500 },
-    { rate: 0.04, floor: 500, ceiling: 3000 },
-    { rate: 0.05, floor: 3000, ceiling: Infinity },
-];
-const AL_PERSONAL_EXEMPTION = 1500; // Single filer
-const AL_RETIREMENT_EXCLUSION = 6000; // Age 65+ exclusion on IRA/RMD income
-// Alabama standard deduction (single): $4,500 max, phases down by income
-// Per Form 40 instructions / ALDOR Standard Deduction Chart (2025/2026)
-function calcALStandardDeduction(alAGI) {
-    if (alAGI <= 20000)
-        return 4500;
-    if (alAGI <= 30499)
-        return 3500;
-    if (alAGI <= 50999)
-        return 2500;
-    return 2000; // $51,000+
-}
-// Alabama income tax calculation — filing status aware
-// Key exemptions: SS fully exempt, government DB pension exempt, age-65 $6k retirement exclusion
-// Key deduction: federal income taxes paid (deductible in Alabama — unique provision)
-function calcAlabamaTax({ pensionAmt, divAmt, cgAmt, intAmt, taxableRMD, rothAmt, k1Amt = 0, federalTaxPaid }) {
-    // SS is fully exempt in Alabama — not included
-    // Government DB pension is fully exempt in Alabama
-    // IRA/RMD distributions: taxable, but age 65+ may exclude up to $6,000
-    const rmdAfterExclusion = Math.max(0, taxableRMD - AL_RETIREMENT_EXCLUSION);
-    // Alabama AGI (no SS, no pension, RMD with exclusion applied)
-    const alAGI = divAmt + cgAmt + intAmt + rmdAfterExclusion + rothAmt + k1Amt; // K-1 income taxable in Alabama
-    // Deductions: standard deduction + personal exemption + federal taxes paid
-    const stdDed = calcALStandardDeduction(alAGI);
-    const totalDed = stdDed + AL_PERSONAL_EXEMPTION + federalTaxPaid;
-    // Alabama taxable income
-    const alTaxableIncome = Math.max(0, alAGI - totalDed);
-    // Apply Alabama brackets
-    let tax = 0;
-    for (const b of AL_BRACKETS) {
-        if (alTaxableIncome <= b.floor)
-            break;
-        const amount = Math.min(alTaxableIncome, b.ceiling) - b.floor;
-        tax += amount * b.rate;
-    }
-    return { alAGI, rmdAfterExclusion, stdDed, alTaxableIncome, alTax: tax };
-}
-// ─── QBI (§199A) Deduction ────────────────────────────────────────────────────
-// 2026 thresholds per IRS Rev. Proc. 2025-32 + OBBB expanded phase-out range
-// K-1 passive partnership income qualifies for 20% QBI deduction
-const QBI_THRESHOLD_2026   = 197300;  // Phase-out begins (single)
-const QBI_PHASEOUT_RANGE   = 75000;   // OBBB expanded from $50k to $75k
-const QBI_UPPER_LIMIT      = 197300 + 75000; // = $272,300 fully phased out
-const QBI_MIN_INCOME       = 1000;    // New 2026: minimum QBI to claim deduction
-const QBI_MIN_DEDUCTION    = 400;     // New 2026: minimum deduction if QBI >= $1,000
-
-// Calculate QBI deduction for K-1 pass-through income
-// Assumes non-SSTB passive partnership (no W-2 wages or UBIA limits below threshold)
-function calcQBI(k1Income, taxableIncomeBeforeQBI) {
-  if (k1Income < QBI_MIN_INCOME) return 0;
-  const tentative = k1Income * 0.20;
-  // IRS cap: deduction cannot exceed 20% of taxable income (after QBI).
-  // Algebraically, this only reduces the deduction when taxableBeforeQBI < tentative
-  // (i.e., the entire pre-QBI taxable income is smaller than the deduction itself).
-  // In the normal case where taxableBeforeQBI >= tentative, the full 20% of K-1 applies.
-  let deduction = taxableIncomeBeforeQBI >= tentative ? tentative : taxableIncomeBeforeQBI;
-  // Phase-out for income above threshold (SSTB and non-SSTB both phase out above limit)
-  if (taxableIncomeBeforeQBI > QBI_UPPER_LIMIT) {
-    deduction = 0;
-  } else if (taxableIncomeBeforeQBI > QBI_THRESHOLD_2026) {
-    const excess = taxableIncomeBeforeQBI - QBI_THRESHOLD_2026;
-    const phaseOutFraction = excess / QBI_PHASEOUT_RANGE;
-    deduction = deduction * (1 - phaseOutFraction);
-  }
-  // Apply $400 minimum if QBI >= $1,000 (new 2026 rule)
-  if (deduction > 0 && deduction < QBI_MIN_DEDUCTION) deduction = QBI_MIN_DEDUCTION;
-  return Math.max(0, deduction);
-}
-
-// Determine taxable SS based on provisional income
-function taxableSS(ssGross, provisionalIncome) {
-    if (provisionalIncome <= SS_THRESH_50)
-        return 0;
-    if (provisionalIncome <= SS_THRESH_85) {
-        return Math.min(ssGross * 0.50, (provisionalIncome - SS_THRESH_50) * 0.50);
-    }
-    const tier1 = Math.min(ssGross * 0.50, (SS_THRESH_85 - SS_THRESH_50) * 0.50);
-    const tier2 = Math.min(ssGross * 0.85 - tier1, (provisionalIncome - SS_THRESH_85) * 0.85);
-    return Math.min(ssGross * 0.85, tier1 + tier2);
-}
-// ─── Filing-Status-Aware Helper Wrappers ─────────────────────────────────────
-function taxableSSFS(ssGross, provisionalIncome, thr50, thr85) {
-  if (provisionalIncome <= thr50) return 0;
-  if (provisionalIncome <= thr85) {
-    return Math.min(ssGross * 0.50, (provisionalIncome - thr50) * 0.50);
-  }
-  const tier1 = Math.min(ssGross * 0.50, (thr85 - thr50) * 0.50);
-  const tier2 = Math.min(ssGross * 0.85 - tier1, (provisionalIncome - thr85) * 0.85);
-  return Math.min(ssGross * 0.85, tier1 + tier2);
-}
-
-function calcOBBBDeductionFS(magi, phaseStart) {
-  if (magi <= phaseStart) return OBBB_SENIOR_MAX;
-  const reduction = (magi - phaseStart) * OBBB_PHASEOUT_RATE;
-  return Math.max(0, OBBB_SENIOR_MAX - reduction);
-}
-
-function calcTaxFS(taxableIncome, brackets) {
-  if (taxableIncome <= 0) return 0;
-  let tax = 0;
-  for (const b of brackets) {
-    if (taxableIncome <= b.floor) break;
-    const amount = Math.min(taxableIncome, b.ceiling) - b.floor;
-    tax += amount * b.rate;
-  }
-  return tax;
-}
-
-function calcQBIFS(k1Income, taxableIncomeBeforeQBI, threshold, upperLimit) {
-  if (k1Income < QBI_MIN_INCOME) return 0;
-  const tentative = k1Income * 0.20;
-  let deduction = taxableIncomeBeforeQBI >= tentative ? tentative : taxableIncomeBeforeQBI;
-  if (taxableIncomeBeforeQBI > upperLimit) {
-    deduction = 0;
-  } else if (taxableIncomeBeforeQBI > threshold) {
-    const range = upperLimit - threshold;
-    const excess = taxableIncomeBeforeQBI - threshold;
-    deduction = deduction * (1 - excess / range);
-  }
-  if (deduction > 0 && deduction < QBI_MIN_DEDUCTION) deduction = QBI_MIN_DEDUCTION;
-  return Math.max(0, deduction);
-}
-
-function calcAlabamaTaxFS({ wagesAmt = 0, pensionAmt, divAmt, cgAmt, intAmt, taxableRMD, rothAmt, k1Amt = 0,
-                             federalTaxPaid, isMFJ, alPersonalExemption, calcALStdDedFS, is65Plus = false }) {
-  // SS fully exempt in Alabama regardless of filing status
-  // Government DB pension fully exempt in Alabama
-  // Wages are fully taxable in Alabama
-  // Age-65 retirement exclusion ($6k): only applies at age 65+
-  const alRetirementExclusion = is65Plus ? AL_RETIREMENT_EXCLUSION : 0;
-  const rmdAfterExclusion = Math.max(0, taxableRMD - alRetirementExclusion);
-  const alAGI = wagesAmt + divAmt + cgAmt + intAmt + rmdAfterExclusion + rothAmt + k1Amt;
-  const stdDed = calcALStdDedFS(alAGI);
-  const totalDed = stdDed + alPersonalExemption + federalTaxPaid;
-  const alTaxableIncome = Math.max(0, alAGI - totalDed);
-  // Alabama brackets differ for MFJ
-  const alBrackets = isMFJ
-    ? [{ rate: 0.02, floor: 0, ceiling: 1000 }, { rate: 0.04, floor: 1000, ceiling: 6000 }, { rate: 0.05, floor: 6000, ceiling: Infinity }]
-    : AL_BRACKETS;
-  let tax = 0;
-  for (const b of alBrackets) {
-    if (alTaxableIncome <= b.floor) break;
-    const amount = Math.min(alTaxableIncome, b.ceiling) - b.floor;
-    tax += amount * b.rate;
-  }
-  return { alAGI, rmdAfterExclusion, stdDed, alTaxableIncome, alTax: tax };
-}
-
+// A blank field is "not entered", which is different from a zero.
+const parseOptional = (s) => (String(s).trim() === "" ? null : parseDollar(s));
 // ─── InputField Component ─────────────────────────────────────────────────────
 function InputField({ label, value, onChange, hint }) {
     return (React.createElement("div", { className: "input-group" },
@@ -248,11 +48,12 @@ function InputField({ label, value, onChange, hint }) {
 }
 // ─── Main App ─────────────────────────────────────────────────────────────────
 function RothPlanner() {
-    var _a;
+    const [taxYear, setTaxYear] = useState(DEFAULT_YEAR);
     const [wages, setWages] = useState("");       // W-2 / ordinary earned income
     const [ss, setSS] = useState("");
     const [pension, setPension] = useState("");
     const [dividends, setDiv] = useState("");
+    const [qualifiedDividends, setQualDiv] = useState(""); // the part of dividends taxed at gains rates
     const [capGains, setCG] = useState("");
     const [interest, setInt] = useState("");
     const [rmds, setRMDs] = useState("");
@@ -266,7 +67,8 @@ function RothPlanner() {
     const [spouse65, setSpouse65] = useState(true);  // Is spouse also 65+? (MFJ only)
     const [priorYearFed, setPriorYearFed] = useState("");   // Prior year federal tax (Form 1040 Line 24)
     const [priorYearAL, setPriorYearAL]   = useState("");   // Prior year Alabama tax (Form 40 Line 17)
-    const [activeTab, setActiveTab] = useState("tax"); // "tax" | "estimated"
+    const [priorYearAGI, setPriorYearAGI] = useState("");   // Prior year AGI (Form 1040 Line 11)
+    const [laterRate, setLaterRate] = useState("22");       // Combined rate expected on this money later, in %
     // ── Save / Load ───────────────────────────────────────────────────────────
     // localStorage for auto-persistence + Export/Import JSON for cross-device sharing.
     // Matches the pattern used in the companion Retirement Planner tool.
@@ -314,7 +116,30 @@ function RothPlanner() {
         setSaveMsg({ text, type });
         setTimeout(() => setSaveMsg(null), 2800);
     };
-    const currentValues = () => ({ wages, ss, pension, dividends, capGains, interest, rmds, qcds, roth, targetBracket, filingStatus, age, accountValue, k1Income, spouse65, priorYearFed, priorYearAL });
+    const currentValues = () => ({ taxYear, wages, ss, pension, dividends, qualifiedDividends, capGains, interest, rmds, qcds, roth, targetBracket, filingStatus, age, accountValue, k1Income, spouse65, priorYearFed, priorYearAL, priorYearAGI, laterRate });
+    // Fill every field from a saved scenario. Older files lack some fields; those
+    // get the default rather than keeping whatever was on screen.
+    const applyScenario = (s) => {
+        const text = (v, fallback = "") => (v !== undefined && v !== null ? String(v) : fallback);
+        setTaxYear(TAX_YEARS.includes(s.taxYear) ? s.taxYear : 2026);
+        setFilingStatus(s.filingStatus === "mfj" ? "mfj" : "single");
+        setWages(text(s.wages)); setSS(text(s.ss)); setPension(text(s.pension));
+        setDiv(text(s.dividends)); setQualDiv(text(s.qualifiedDividends)); setCG(text(s.capGains));
+        setInt(text(s.interest)); setRMDs(text(s.rmds)); setQCDs(text(s.qcds)); setRoth(text(s.roth));
+        setK1(text(s.k1Income)); setAge(text(s.age)); setAccountValue(text(s.accountValue));
+        setSpouse65(s.spouse65 !== false);
+        setTargetBracket([12, 22, 24].includes(s.targetBracket) ? s.targetBracket : 12);
+        setPriorYearFed(text(s.priorYearFed)); setPriorYearAL(text(s.priorYearAL)); setPriorYearAGI(text(s.priorYearAGI));
+        setLaterRate(text(s.laterRate, "22"));
+    };
+    // Moving to another tax year moves the age with it; balances need new figures.
+    const changeYear = (year) => {
+        if (year === taxYear) return;
+        const a = parseInt(age);
+        if (a) setAge(String(a + year - taxYear));
+        setTaxYear(year);
+        flashMsg(`Now ${year}${a ? `, age ${a + year - taxYear}` : ""}. Update balances and income for that year.`);
+    };
     const handleSave = () => {
         const name = saveName.trim();
         if (!name) {
@@ -327,30 +152,11 @@ function RothPlanner() {
         flashMsg(`"${name}" saved ✓`);
     };
     const handleLoad = (name) => {
-        var _a, _b, _c, _d, _e, _f, _g, _h;
         const s = savedScenarios[name];
         if (!s)
             return;
-        setWages(s.wages != null ? s.wages : "");
-        setSS((_a = s.ss) !== null && _a !== void 0 ? _a : "");
-        setPension((_b = s.pension) !== null && _b !== void 0 ? _b : "");
-        setDiv((_c = s.dividends) !== null && _c !== void 0 ? _c : "");
-        setCG((_d = s.capGains) !== null && _d !== void 0 ? _d : "");
-        setInt((_e = s.interest) !== null && _e !== void 0 ? _e : "");
-        setRMDs((_f = s.rmds) !== null && _f !== void 0 ? _f : "");
-        setQCDs((_g = s.qcds) !== null && _g !== void 0 ? _g : "");
-        setRoth((_h = s.roth) !== null && _h !== void 0 ? _h : "");
-        if (s.targetBracket)
-            setTargetBracket(s.targetBracket);
-        if (s.age)
-            setAge(s.age);
-        if (s.accountValue !== undefined)
-            setAccountValue(s.accountValue);
+        applyScenario(s);
         setLoadOpen(false);
-        if (s.k1Income !== undefined) setK1(s.k1Income);
-        if (s.spouse65 !== undefined) setSpouse65(s.spouse65);
-        if (s.priorYearFed !== undefined) setPriorYearFed(s.priorYearFed);
-        if (s.priorYearAL  !== undefined) setPriorYearAL(s.priorYearAL);
         setSaveName(name);
         flashMsg(`"${name}" loaded ✓`);
     };
@@ -366,6 +172,7 @@ function RothPlanner() {
         setSS("");
         setPension("");
         setDiv("");
+        setQualDiv("");
         setCG("");
         setInt("");
         setRMDs("");
@@ -375,6 +182,8 @@ function RothPlanner() {
         setSpouse65(true);
         setPriorYearFed("");
         setPriorYearAL("");
+        setPriorYearAGI("");
+        setLaterRate("22");
         setFilingStatus("single");
         setTargetBracket(12);
         setAge("");
@@ -429,30 +238,15 @@ function RothPlanner() {
         reader.onload = (ev) => {
             try {
                 const imported = JSON.parse(ev.target.result);
+                const isScenario = (v) => v && typeof v === "object" && !Array.isArray(v);
+                if (!isScenario(imported) || !Object.values(imported).every(isScenario)) throw new Error("not a scenario file");
                 const merged = Object.assign(Object.assign({}, savedScenarios), imported);
                 lsSet(STORAGE_KEY, JSON.stringify(merged));
                 setSavedScenarios(merged);
                 // Auto-load the first imported scenario directly into the fields
                 const firstName = Object.keys(imported)[0];
                 if (firstName) {
-                    const s = imported[firstName];
-                    setWages(s.wages != null ? s.wages : "");
-                    setSS(s.ss != null ? s.ss : "");
-                    setPension(s.pension != null ? s.pension : "");
-                    setDiv(s.dividends != null ? s.dividends : "");
-                    setCG(s.capGains != null ? s.capGains : "");
-                    setInt(s.interest != null ? s.interest : "");
-                    setRMDs(s.rmds != null ? s.rmds : "");
-                    setQCDs(s.qcds != null ? s.qcds : "");
-                    setRoth(s.roth != null ? s.roth : "");
-                    if (s.targetBracket) setTargetBracket(s.targetBracket);
-                    if (s.filingStatus)   setFilingStatus(s.filingStatus);
-                    if (s.age) setAge(s.age);
-                    if (s.accountValue !== undefined) setAccountValue(s.accountValue);
-                    if (s.k1Income !== undefined) setK1(s.k1Income);
-                    if (s.spouse65 !== undefined) setSpouse65(s.spouse65);
-                    if (s.priorYearFed !== undefined) setPriorYearFed(s.priorYearFed);
-        if (s.priorYearAL  !== undefined) setPriorYearAL(s.priorYearAL);
+                    applyScenario(imported[firstName]);
                     setSaveName(firstName);
                     const count = Object.keys(imported).length;
                     flashMsg("Imported " + count + " scenario(s) — \"" + firstName + "\" loaded");
@@ -476,142 +270,33 @@ function RothPlanner() {
     };
     const ageNum = parseInt(age) || 0;
     const accountValueNum = parseDollar(accountValue);
-    const calculatedRMD = calcRMD(accountValueNum, ageNum);
+    const calculatedRMD = rmdFor(accountValueNum, ageNum, taxYear);
+    const rmdAge = rmdFor(100000, ageNum, taxYear) > 0;
     const inputs = {
+        taxYear, filingStatus, spouse65, age: ageNum,
+        accountValue: accountValueNum,
         wages: parseDollar(wages),
         ss: parseDollar(ss),
         pension: parseDollar(pension),
         dividends: parseDollar(dividends),
+        qualifiedDividends: parseDollar(qualifiedDividends),
         capGains: parseDollar(capGains),
         interest: parseDollar(interest),
         rmds: parseDollar(rmds) || calculatedRMD,
         qcds: parseDollar(qcds),
         roth: parseDollar(roth),
         k1Income: parseDollar(k1Income),
-        filingStatus,
-        priorYearFed: parseDollar(priorYearFed),
-        priorYearAL:  parseDollar(priorYearAL),
     };
-    const results = useMemo(() => {
-        const { wages: wagesAmt, ss: ssAmt, pension: pensionAmt, dividends: divAmt, capGains: cgAmt, interest: intAmt, rmds: rmdAmt, qcds: qcdAmt, roth: rothAmt, k1Income: k1Amt, filingStatus: fs, priorYearFed: priorFed, priorYearAL: priorAL } = inputs;
-        const isMFJ = fs === "mfj";
-
-        // ── Filing-status-aware federal parameters (2026, Rev. Proc. 2025-32) ──
-        const stdDedFed   = isMFJ ? 32200  : 16100;   // Standard deduction
-        const is65Plus    = ageNum >= 65;               // Both federal age-gated deductions require age 65+
-        const over65Extra = is65Plus
-            ? (isMFJ ? (1650 + (spouse65 ? 1650 : 0)) : 2050)  // IRS additional std ded: $1,650/spouse (MFJ) or $2,050 (single)
-            : 0;
-        const obbPhaseStart = isMFJ ? 150000 : 75000;  // OBBB senior ded phaseout start
-        const ssThr50     = isMFJ ? 32000  : 25000;    // SS provisional income 50% threshold
-        const ssThr85     = isMFJ ? 44000  : 34000;    // SS provisional income 85% threshold
-        // Federal brackets
-        const brackets    = isMFJ ? [
-          { rate: 0.10, floor: 0,       ceiling: 23200  },
-          { rate: 0.12, floor: 23200,   ceiling: 94300  },
-          { rate: 0.22, floor: 94300,   ceiling: 201050 },
-          { rate: 0.24, floor: 201050,  ceiling: 383900 },
-          { rate: 0.32, floor: 383900,  ceiling: 487450 },
-          { rate: 0.35, floor: 487450,  ceiling: 731200 },
-          { rate: 0.37, floor: 731200,  ceiling: Infinity },
-        ] : BRACKETS;
-        const bracketCeilings = isMFJ ? { 12: 94300, 22: 201050 } : BRACKET_CEILINGS;
-        // QBI thresholds
-        const qbiThreshold = isMFJ ? 394600 : 197300;
-        const qbiUpperLimit = isMFJ ? 544600 : 272300;
-        // Safe harbor AGI threshold (110% kicks in above $150k for single, $150k for MFJ same rule)
-        const safeHarborAGIThresh = 150000;
-        // AL personal exemption
-        const alPersonalExemption = isMFJ ? 3000 : 1500;
-        // AL standard deduction (MFJ: max $8,500 phases down)
-        const calcALStdDedFS = (alAGI) => {
-          if (isMFJ) {
-            if (alAGI <= 20000)  return 8500;
-            if (alAGI <= 30000)  return 7500;
-            if (alAGI <= 50000)  return 6500;
-            return 5500;
-          }
-          return calcALStandardDeduction(alAGI);
-        };
-        // QCDs reduce taxable RMDs (up to RMD amount, max $105k in 2026)
-        const qcdApplied = Math.min(qcdAmt, rmdAmt, 105000);
-        const taxableRMD = rmdAmt - qcdApplied;
-        const provisionalIncome = wagesAmt + pensionAmt + divAmt + cgAmt + intAmt + taxableRMD + rothAmt + k1Amt + ssAmt * 0.5;
-        // Use filing-status-aware SS thresholds
-        const ss50 = ssThr50; const ss85 = ssThr85;
-        const taxSSAmt = taxableSSFS(ssAmt, provisionalIncome, ss50, ss85);
-        // AGI
-        const agi = wagesAmt + taxSSAmt + pensionAmt + divAmt + cgAmt + intAmt + taxableRMD + rothAmt + k1Amt;
-        // OBBB $6,000 senior deduction with phaseout based on MAGI (≈ AGI here)
-        const obbDeduction = is65Plus ? calcOBBBDeductionFS(agi, obbPhaseStart) : 0;
-        const totalDeduction = stdDedFed + over65Extra + obbDeduction;
-        // Taxable income before QBI deduction
-        const taxableBeforeQBI = Math.max(0, agi - totalDeduction);
-        // QBI deduction on K-1 pass-through income (§199A)
-        const qbiDeduction = calcQBIFS(k1Amt, taxableBeforeQBI, qbiThreshold, qbiUpperLimit);
-        const taxableIncome = Math.max(0, taxableBeforeQBI - qbiDeduction);
-        const taxOwed = calcTaxFS(taxableIncome, brackets);
-        const effectiveRate = agi > 0 ? taxOwed / agi : 0;
-        // Room in selected bracket
-        const bracketCeiling = bracketCeilings[targetBracket];
-        const additionalRoom = Math.max(0, bracketCeiling - taxableIncome);
-        // Marginal bracket
-        let marginalBracket = "10%";
-        for (const b of [...brackets].reverse()) {
-            if (taxableIncome > b.floor) {
-                marginalBracket = `${(b.rate * 100).toFixed(0)}%`;
-                break;
-            }
-        }
-        // ── Alabama State Tax ──────────────────────────────────────────────────
-        const alResult = calcAlabamaTaxFS({
-            wagesAmt, pensionAmt, divAmt, cgAmt, intAmt, taxableRMD, rothAmt, k1Amt,
-            federalTaxPaid: taxOwed, isMFJ, alPersonalExemption, calcALStdDedFS, is65Plus,
-        });
-        const combinedTax = taxOwed + alResult.alTax;
-        const combinedEffRate = agi > 0 ? combinedTax / agi : 0;
-        // ── IRMAA thresholds (2026 projected) ────────────────────────────────
-        // Medicare Part B/D surcharge kicks in at these MAGI levels
-        const irmaaThreshold = isMFJ ? 212000 : 106000;
-        const irmaaExceeded = agi > irmaaThreshold;
-        const irmaaRoom = Math.max(0, irmaaThreshold - agi);
-        // ── Estimated Quarterly Taxes ─────────────────────────────────────────
-        // Safe harbor: 100% of prior year tax (110% if prior AGI > $150k)
-        // Using 110% threshold conservatively since pension income likely > $150k AGI
-        const priorTotalTax = priorFed + priorAL;
-        const safeHarborMultiplier = agi > safeHarborAGIThresh ? 1.10 : 1.00;
-        const safeHarborAnnual = priorTotalTax * safeHarborMultiplier;
-        const safeHarborQuarterly = safeHarborAnnual / 4;
-        // Current year method: 90% of projected total tax
-        const currentYearMethod = combinedTax * 0.90;
-        const currentYearQuarterly = currentYearMethod / 4;
-        // Recommended: lesser of the two (pays less out of pocket)
-        const recommendedAnnual = priorTotalTax > 0 ? Math.min(safeHarborAnnual, combinedTax * 0.90) : combinedTax * 0.90;
-        const recommendedQuarterly = recommendedAnnual / 4;
-        // Already owed vs safe harbor
-        const needsEstimatedTax = combinedTax > 1000;
-        return {
-            taxSSAmt, taxSSPct: ssAmt > 0 ? (taxSSAmt / ssAmt * 100).toFixed(0) : 0,
-            provisionalIncome,
-            taxableRMD, qcdApplied,
-            agi, taxableIncome, taxOwed, effectiveRate,
-            additionalRoom, marginalBracket, bracketCeiling,
-            obbDeduction, totalDeduction, stdDeduction: stdDedFed, over65Extra, isMFJ, is65Plus,
-            qbiDeduction, taxableBeforeQBI,
-            // Alabama
-            alAGI: alResult.alAGI,
-            alStdDed: alResult.stdDed,
-            alTaxableIncome: alResult.alTaxableIncome,
-            alTax: alResult.alTax,
-            alPersonalExemption,
-            alRMDExclusion: is65Plus ? Math.min(inputs.rmds || calculatedRMD, AL_RETIREMENT_EXCLUSION) : 0,
-            combinedTax, combinedEffRate,
-            irmaaThreshold, irmaaExceeded, irmaaRoom,
-            safeHarborAnnual, safeHarborQuarterly, currentYearMethod, currentYearQuarterly,
-            recommendedAnnual, recommendedQuarterly, needsEstimatedTax, priorTotalTax, priorFed, priorAL,
-        };
-        // calculatedRMD exposed directly via outer scope
-    }, [inputs.wages, inputs.ss, inputs.pension, inputs.dividends, inputs.capGains, inputs.interest, inputs.rmds, inputs.qcds, inputs.roth, inputs.k1Income, inputs.filingStatus, inputs.priorYearFed, inputs.priorYearAL, targetBracket, ageNum, spouse65]);
+    const laterRateNum = Math.min(parseDollar(laterRate), 60) / 100;
+    const inputKey = JSON.stringify(inputs);
+    const results = useMemo(() => calculate(inputs), [inputKey]);
+    const { top: bracketCeiling, room: additionalRoom } = useMemo(() => bracketRoom(inputs, targetBracket), [inputKey, targetBracket]);
+    const ladder = useMemo(() => conversionLadder(inputs), [inputKey]);
+    const best = useMemo(() => bestConversion(inputs, laterRateNum), [inputKey, laterRateNum]);
+    const est = estimatedTax(results, { priorFed: parseOptional(priorYearFed), priorAL: parseOptional(priorYearAL), priorAGI: parseOptional(priorYearAGI) });
+    const canConvert = convertible(inputs);
+    const { al, irmaa } = results;
+    const statusLabel = results.isMFJ ? "MFJ" : "Single";
     return (React.createElement(React.Fragment, null,
         React.createElement("style", null, `
         @import url('https://fonts.googleapis.com/css2?family=Playfair+Display:wght@400;600;700&family=Source+Sans+3:wght@300;400;500;600&display=swap');
@@ -874,7 +559,7 @@ function RothPlanner() {
           opacity: 0.7;
         }
         .rmd-inputs-row { display: flex; gap: 12px; align-items: flex-end; }
-        .rmd-age-field { flex: 0 0 90px; }
+        .rmd-age-field { flex: 0 0 110px; }
         .rmd-acct-field { flex: 1; }
         .rmd-age-field label, .rmd-acct-field label {
           display: block; font-size: 0.78rem; font-weight: 600;
@@ -906,6 +591,24 @@ function RothPlanner() {
           font-style: italic;
         }
 
+        /* Conversion cost table */
+        .later-rate { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; font-size: 0.9rem; margin-bottom: 16px; }
+        .later-rate input { width: 76px; padding: 7px 10px; }
+        .best-box { background: var(--navy); color: #fff; border-radius: 10px; padding: 20px 24px; display: flex; gap: 24px; align-items: center; flex-wrap: wrap; }
+        .best-text { flex: 1 1 260px; font-size: 0.88rem; line-height: 1.5; color: rgba(255,255,255,0.8); }
+        .best-label { font-size: 0.8rem; color: rgba(255,255,255,0.7); margin-bottom: 4px; }
+        .cost-scroll { overflow-x: auto; margin-top: 20px; }
+        .cost-table { width: 100%; border-collapse: collapse; font-size: 0.86rem; font-variant-numeric: tabular-nums; min-width: 680px; }
+        .cost-table th { text-align: right; font-size: 0.78rem; color: var(--muted); font-weight: 600; padding: 6px 10px; border-bottom: 2px solid var(--rule); }
+        .cost-table td { text-align: right; padding: 7px 10px; border-bottom: 1px solid #f0f3f8; white-space: nowrap; }
+        .cost-table th:first-child, .cost-table td:first-child, .cost-table th:last-child, .cost-table td:last-child { text-align: left; }
+        .cost-table td:last-child { white-space: normal; color: var(--muted); font-size: 0.8rem; }
+        .cost-table .rate { font-weight: 700; }
+        .cost-table .under { color: var(--green); }
+        .cost-table .over { color: var(--red); }
+        .cost-table tr.current td { background: rgba(201,168,76,0.14); }
+        .plain-note { font-size: 0.8rem; color: var(--muted); line-height: 1.5; margin-top: 12px; }
+
         /* Roth conversion row highlight */
         .wf-row.roth-row .wf-label { color: var(--gold); font-weight: 600; }
         .wf-row.roth-row .wf-value { color: var(--gold); }
@@ -914,11 +617,16 @@ function RothPlanner() {
             React.createElement("div", { className: "header" },
                 React.createElement("div", { className: "header-seal" }, "\uD83C\uDFDB\uFE0F"),
                 React.createElement("h1", null, "Tax & Roth Conversion Estimator"),
-                React.createElement("p", null, `2026 Tax Year · ${filingStatus === "mfj" ? "Married Filing Jointly" : "Single Filer"} · Age ${ageNum || 79}`),
+                React.createElement("p", null, `${taxYear} Tax Year · ${filingStatus === "mfj" ? "Married Filing Jointly" : "Single Filer"}${ageNum ? ` · Age ${ageNum}` : ""}`),
                 React.createElement("div", { className: "gold-rule" })),
             React.createElement("div", { className: "savebar" },
-                React.createElement("div", { style: {display:"flex", alignItems:"center", gap:"8px", marginRight:"8px"} },
-                    React.createElement("span", { className: "savebar-label" }, "Filing Status:"),
+                React.createElement("div", { style: {display:"flex", alignItems:"center", gap:"8px", marginRight:"8px", flexWrap:"wrap"} },
+                    React.createElement("span", { className: "savebar-label" }, "Tax Year:"),
+                    React.createElement("div", { className: "bracket-toggle" },
+                        TAX_YEARS.map(y => React.createElement("button", {
+                            key: y, className: `bracket-btn ${taxYear === y ? "active" : ""}`, onClick: () => changeYear(y)
+                        }, y))),
+                    React.createElement("span", { className: "savebar-label", style: { marginLeft: "10px" } }, "Filing Status:"),
                     React.createElement("div", { className: "bracket-toggle" },
                         React.createElement("button", {
                             className: `bracket-btn ${filingStatus === "single" ? "active" : ""}`,
@@ -965,10 +673,11 @@ function RothPlanner() {
                         React.createElement(InputField, { label: "W-2 / Ordinary Wages", value: wages, onChange: setWages, hint: "Fully taxable federal and state \u00B7 Include salary, hourly wages, tips" }),
                         React.createElement(InputField, { label: "Social Security (Annual Gross)", value: ss, onChange: setSS, hint: "50\u201385% may be taxable based on provisional income" }),
                         React.createElement(InputField, { label: "Pension (Defined Benefit)", value: pension, onChange: setPension, hint: "Government/corporate defined benefit pension \u00B7 Fully exempt in Alabama" }),
-                        React.createElement(InputField, { label: "Ordinary Dividends", value: dividends, onChange: setDiv }),
-                        React.createElement(InputField, { label: "Long-Term Capital Gains", value: capGains, onChange: setCG, hint: "Preferential rate (simplified as ordinary here)" }),
+                        React.createElement(InputField, { label: "Ordinary Dividends (Total)", value: dividends, onChange: setDiv, hint: "Form 1099-DIV box 1a" }),
+                        React.createElement(InputField, { label: "Of Which, Qualified Dividends", value: qualifiedDividends, onChange: setQualDiv, hint: "Form 1099-DIV box 1b \u00B7 Taxed at the lower capital gains rates" }),
+                        React.createElement(InputField, { label: "Long-Term Capital Gains", value: capGains, onChange: setCG, hint: "Taxed at 0%, 15% or 20% depending on your income" }),
                         React.createElement(InputField, { label: "Interest Income", value: interest, onChange: setInt }),
-                        React.createElement(InputField, { label: "K-1 Business Income (Pass-Through)", value: k1Income, onChange: setK1, hint: "Partnership/LLC passive income · 20% QBI deduction (§199A) applied automatically" }))),
+                        React.createElement(InputField, { label: "K-1 Business Income (Pass-Through)", value: k1Income, onChange: setK1, hint: "Passive partnership/LLC income · 20% QBI deduction (§199A) applied automatically" }))),
                 React.createElement("div", { className: "card" },
                     React.createElement("div", { className: "card-header" },
                         React.createElement("span", { className: "card-icon" }, "\u2696\uFE0F"),
@@ -978,19 +687,19 @@ function RothPlanner() {
                             React.createElement("div", { className: "rmd-section-title" }, "RMD Calculator"),
                             React.createElement("div", { className: "rmd-inputs-row" },
                                 React.createElement("div", { className: "rmd-age-field" },
-                                    React.createElement("label", null, "Current Age"),
+                                    React.createElement("label", null, `Age, End of ${taxYear}`),
                                     React.createElement("input", { type: "number", min: "1", max: "120", value: age, onChange: e => setAge(e.target.value), className: "age-input" })),
                                 React.createElement("div", { className: "rmd-acct-field" },
                                     React.createElement("label", null, "Total RMD-Eligible Accounts",
-                                        ageNum >= 73 && !accountValue && React.createElement("span", { style: { color: "var(--gold2)", fontSize: "0.75rem", marginLeft: "8px", fontWeight: 600 } }, "← Enter to calculate RMD")),
+                                        rmdAge && !accountValue && React.createElement("span", { style: { color: "var(--gold2)", fontSize: "0.75rem", marginLeft: "8px", fontWeight: 600 } }, "← Enter to calculate RMD")),
                                     React.createElement("div", { className: "input-wrap" },
                                         React.createElement("span", { className: "dollar-sign" }, "$"),
-                                        React.createElement("input", { type: "text", value: accountValue, onChange: e => setAccountValue(e.target.value), placeholder: "Enter account balance" })))),
+                                        React.createElement("input", { type: "text", value: accountValue, onChange: e => setAccountValue(e.target.value), placeholder: `Balance on Dec 31, ${taxYear - 1}` })))),
                             calculatedRMD > 0 && (React.createElement("div", { className: "rmd-result-row" },
                                 React.createElement("span", { className: "rmd-result-label" },
                                     "Calculated RMD (Age ",
                                     ageNum,
-                                    ", Divisor ", (_a = ULT[Math.min(ageNum, 120)]) !== null && _a !== void 0 ? _a : "—",
+                                    ", Divisor ", PlannerEngine.RMD_FACTORS[Math.min(ageNum, 120)],
                                     ")"),
                                 React.createElement("span", { className: "rmd-result-value" }, fmt(calculatedRMD)))),
                             calculatedRMD > 0 && (React.createElement("div", { className: "rmd-override-hint" }, "\u2191 Used automatically below \u2014 override by entering a manual RMD amount"))),
@@ -1002,25 +711,26 @@ function RothPlanner() {
                                     React.createElement("button", { className: `toggle-btn ${spouse65 ? "active" : ""}`, onClick: () => setSpouse65(true) }, "Yes"),
                                     React.createElement("button", { className: `toggle-btn ${!spouse65 ? "active" : ""}`, onClick: () => setSpouse65(false) }, "No"))),
                             React.createElement("div", { className: "hint" }, spouse65
-                                ? "Both spouses 65+ → additional standard deduction of $3,300 ($1,650 × 2)"
-                                : "Only primary filer 65+ → additional standard deduction of $1,650")),
-                        React.createElement("div", { style: { opacity: ageNum > 0 && ageNum < 71 ? 0.4 : 1, pointerEvents: ageNum > 0 && ageNum < 71 ? "none" : "auto" } },
+                                ? `Adds ${fmt(results.per65)} to the standard deduction, and a second senior deduction of up to $6,000`
+                                : "The age-65 deductions are counted for you only")),
+                        React.createElement("div", { style: { opacity: ageNum > 0 && ageNum < PlannerEngine.QCD_START_AGE ? 0.4 : 1, pointerEvents: ageNum > 0 && ageNum < PlannerEngine.QCD_START_AGE ? "none" : "auto" } },
                             React.createElement(InputField, {
-                                label: ageNum > 0 && ageNum < 71 ? "QCDs (Not eligible — requires age 70\u00BD+)" : "QCDs (Qualified Charitable)",
+                                label: ageNum > 0 && ageNum < PlannerEngine.QCD_START_AGE ? "QCDs (Not eligible — requires age 70\u00BD+)" : "QCDs (Qualified Charitable)",
                                 value: qcds,
                                 onChange: setQCDs,
-                                hint: ageNum > 0 && ageNum < 71 ? "QCDs require age 70\u00BD or older" : "Reduces taxable RMDs \u00B7 2026 limit: $105,000"
+                                hint: ageNum > 0 && ageNum < PlannerEngine.QCD_START_AGE ? "QCDs require age 70\u00BD or older" : `Reduces taxable RMDs \u00B7 From age 70\u00BD \u00B7 ${taxYear} limit: ${fmt(results.qcdLimit)} (one person\u2019s)`
                             })),
                         React.createElement(InputField, { label: "Roth Conversion Amount", value: roth, onChange: setRoth, hint: "Enter a conversion to see tax impact" }),
-                        React.createElement(InputField, { label: "Prior Year Federal Tax", value: priorYearFed, onChange: setPriorYearFed, hint: "From Form 1040 Line 24 (total tax)" }),
-                        React.createElement(InputField, { label: "Prior Year Alabama Tax", value: priorYearAL,  onChange: setPriorYearAL,  hint: "From AL Form 40 Line 17 (net tax due)" }))),
+                        React.createElement(InputField, { label: "Prior Year Federal Tax", value: priorYearFed, onChange: setPriorYearFed, hint: `${taxYear - 1} Form 1040, line 24 (total tax)` }),
+                        React.createElement(InputField, { label: "Prior Year AGI", value: priorYearAGI, onChange: setPriorYearAGI, hint: `${taxYear - 1} Form 1040, line 11 \u00B7 If blank, this year\u2019s AGI is used` }),
+                        React.createElement(InputField, { label: "Prior Year Alabama Tax", value: priorYearAL,  onChange: setPriorYearAL,  hint: `${taxYear - 1} Alabama Form 40, net tax due after credits` }))),
                 React.createElement("div", { className: "card results-card" },
                     React.createElement("div", { className: "card-header" },
                         React.createElement("span", { className: "card-icon" }, "\uD83D\uDCCA"),
                         React.createElement("h2", null, "Tax Analysis & Conversion Room"),
                         React.createElement("div", { className: "bracket-toggle" },
                             React.createElement("span", { className: "toggle-label" }, "Target Bracket:"),
-                            [12, 22].map(b => (React.createElement("button", { key: b, className: `toggle-btn ${targetBracket === b ? "active" : ""}`, onClick: () => setTargetBracket(b) },
+                            [12, 22, 24].map(b => (React.createElement("button", { key: b, className: `toggle-btn ${targetBracket === b ? "active" : ""}`, onClick: () => setTargetBracket(b) },
                                 b,
                                 "%"))))),
                     React.createElement("div", { className: "card-body" },
@@ -1056,8 +766,8 @@ function RothPlanner() {
                                 React.createElement("div", { className: "stat-sub" },
                                     (results.effectiveRate * 100).toFixed(1),
                                     "% effective rate \u00B7 ",
-                                    results.marginalBracket,
-                                    " marginal"))),
+                                    results.marginalRate,
+                                    "% bracket"))),
                         React.createElement("div", { className: "waterfall" },
                             inputs.wages > 0 && React.createElement("div", { className: "wf-row" },
                                 React.createElement("span", { className: "wf-label" }, "W-2 / Ordinary Wages"),
@@ -1097,112 +807,155 @@ function RothPlanner() {
                                 React.createElement("span", { className: "wf-label" }, "= Adjusted Gross Income"),
                                 React.createElement("span", { className: "wf-value" }, fmt(results.agi))),
                             React.createElement("div", { className: "wf-row" },
-                                React.createElement("span", { className: "wf-label" }, `Standard Deduction (${results.isMFJ ? "MFJ" : "Single"} 2026)`),
+                                React.createElement("span", { className: "wf-label" }, `Standard Deduction (${statusLabel} ${taxYear})`),
                                 React.createElement("span", { className: "wf-value deduct" },
                                     "\u2212 ",
                                     fmt(results.stdDeduction))),
-                            React.createElement("div", { className: "wf-row", style: {opacity: results.is65Plus ? 1 : 0.4} },
+                            React.createElement("div", { className: "wf-row", style: {opacity: (results.count65 > 0) ? 1 : 0.4} },
                                 React.createElement("span", { className: "wf-label" },
-                                    results.is65Plus
+                                    (results.count65 > 0)
                                         ? (results.isMFJ
-                                            ? `Additional Deduction (65+ × ${spouse65 ? "2 spouses" : "1 spouse"})`
+                                            ? `Additional Deduction (65+ × ${results.count65 === 2 ? "2 spouses" : "1 spouse"})`
                                             : "Additional Deduction (Age 65+)")
                                         : "Additional Deduction (Age 65+ — not yet eligible)"),
-                                React.createElement("span", { className: results.is65Plus ? "wf-value deduct" : "wf-value zero" },
-                                    results.is65Plus ? `\u2212 ${fmt(results.over65Extra)}` : "\u2014 n/a")),
-                            React.createElement("div", { className: "wf-row", style: {opacity: results.is65Plus ? 1 : 0.4} },
+                                React.createElement("span", { className: (results.count65 > 0) ? "wf-value deduct" : "wf-value zero" },
+                                    (results.count65 > 0) ? `\u2212 ${fmt(results.over65Extra)}` : "\u2014 n/a")),
+                            React.createElement("div", { className: "wf-row", style: {opacity: (results.count65 > 0) ? 1 : 0.4} },
                                 React.createElement("span", { className: "wf-label" },
                                     "OBBB Senior Deduction ",
                                     React.createElement("span", { className: "wf-note" },
-                                        !results.is65Plus ? "(age 65+ required)" :
-                                        results.agi > (results.isMFJ ? 150000 : 75000) ? "(phased from $6,000)" : "(full)")),
-                                React.createElement("span", { className: `wf-value ${results.is65Plus && results.obbDeduction > 0 ? "deduct" : "zero"}` },
-                                    !results.is65Plus ? "\u2014 n/a" :
-                                    results.obbDeduction > 0 ? `\u2212 ${fmt(results.obbDeduction)}` : "\u2014 phased out")),
+                                        !(results.count65 > 0) ? "(age 65+ required)" :
+                                        results.seniorDeduction < results.seniorDeductionMax ? `(reduced from ${fmt(results.seniorDeductionMax)})` : "(full)")),
+                                React.createElement("span", { className: `wf-value ${(results.count65 > 0) && results.seniorDeduction > 0 ? "deduct" : "zero"}` },
+                                    !(results.count65 > 0) ? "\u2014 n/a" :
+                                    results.seniorDeduction > 0 ? `\u2212 ${fmt(results.seniorDeduction)}` : "\u2014 phased out")),
                             results.qbiDeduction > 0 && (React.createElement("div", { className: "wf-row" },
                                 React.createElement("span", { className: "wf-label" },
                                     "QBI Deduction (§199A) ",
-                                    React.createElement("span", { className: "wf-note" }, "20% of K-1 income")),
+                                    React.createElement("span", { className: "wf-note" }, "up to 20% of K-1 income")),
                                 React.createElement("span", { className: "wf-value deduct" },
                                     "\u2212 ", fmt(results.qbiDeduction)))),
                             React.createElement("div", { className: "wf-row total" },
                                 React.createElement("span", { className: "wf-label" }, "= Taxable Income"),
-                                React.createElement("span", { className: "wf-value" }, fmt(results.taxableIncome)))),
+                                React.createElement("span", { className: "wf-value" }, fmt(results.taxableIncome))),
+                            [["Of which gains and qualified dividends ", "(taxed at 0% / 15% / 20%)", results.preferential],
+                             ["3.8% Net Investment Income Tax ", "(included in federal tax)", results.niit],
+                             ["0.9% Additional Medicare Tax ", "(included in federal tax)", results.additionalMedicare]]
+                                .filter(([, , amount]) => amount > 0)
+                                .map(([label, note, amount]) => React.createElement("div", { key: label, className: "wf-row" },
+                                    React.createElement("span", { className: "wf-label" }, label, React.createElement("span", { className: "wf-note" }, note)),
+                                    React.createElement("span", { className: "wf-value" }, fmt(amount))))),
                         React.createElement("div", { className: "conversion-box" },
                             React.createElement("div", { className: "conversion-icon" }, "\uD83D\uDD04"),
                             React.createElement("div", { className: "conversion-main" },
                                 React.createElement("h3", null,
-                                    "Available Room in ",
+                                    inputs.roth > 0 ? "Further Room in " : "Conversion Room in ",
                                     targetBracket,
                                     "% Bracket"),
-                                React.createElement("div", { className: "conversion-amount" }, fmt(results.additionalRoom)),
-                                React.createElement("div", { className: "conversion-sub" }, results.additionalRoom > 0
-                                    ? `Additional conversion stays in the ${targetBracket}% bracket`
-                                    : "Taxable income already at or above the 12% ceiling")),
+                                React.createElement("div", { className: "conversion-amount" }, fmt(additionalRoom)),
+                                React.createElement("div", { className: "conversion-sub" }, additionalRoom > 0
+                                    ? (canConvert !== null && additionalRoom > canConvert - inputs.roth
+                                        ? `More than the ${fmt(Math.max(0, canConvert - inputs.roth))} left to convert after your RMD`
+                                        : `Converting this much${inputs.roth > 0 ? " more" : ""} lands at the top of the ${targetBracket}% bracket, counting the extra Social Security it makes taxable`)
+                                    : `Ordinary taxable income is already at or above the ${targetBracket}% ceiling`)),
                             React.createElement("div", { className: "conversion-details" },
                                 React.createElement("div", { className: "cd-row" },
                                     React.createElement("span", { className: "cd-label" },
                                         targetBracket,
                                         "% Bracket Ceiling"),
-                                    React.createElement("span", { className: "cd-value" }, fmt(results.bracketCeiling))),
+                                    React.createElement("span", { className: "cd-value" }, fmt(bracketCeiling))),
                                 React.createElement("div", { className: "cd-row" },
-                                    React.createElement("span", { className: "cd-label" }, "Current Taxable Income"),
-                                    React.createElement("span", { className: "cd-value" }, fmt(results.taxableIncome))),
+                                    React.createElement("span", { className: "cd-label" }, "Ordinary Taxable Income"),
+                                    React.createElement("span", { className: "cd-value" }, fmt(results.ordinaryTaxable))),
                                 React.createElement("div", { className: "cd-row" },
-                                    React.createElement("span", { className: "cd-label" }, "Remaining Room"),
-                                    React.createElement("span", { className: "cd-value gold" }, fmt(results.additionalRoom))),
+                                    React.createElement("span", { className: "cd-label" }, "Conversion Room"),
+                                    React.createElement("span", { className: "cd-value gold" }, fmt(additionalRoom))),
                                 React.createElement("div", { className: "cd-row" },
                                     React.createElement("span", { className: "cd-label" }, "Marginal Bracket"),
-                                    React.createElement("span", { className: "cd-value" }, results.marginalBracket)),
+                                    React.createElement("span", { className: "cd-value" }, `${results.marginalRate}%`)),
                                 React.createElement("div", { className: "cd-row" },
-                                    React.createElement("span", { className: "cd-label" }, `Total Deductions (Age ${ageNum || 79})`),
+                                    React.createElement("span", { className: "cd-label" }, "Total Deductions"),
                                     React.createElement("span", { className: "cd-value" }, fmt(results.totalDeduction)))))),
                         React.createElement("div", { style: {
                             marginTop: "16px", padding: "14px 18px", borderRadius: "8px",
-                            background: results.irmaaExceeded ? "var(--red-l)" : "var(--green-l)",
-                            border: `1px solid ${results.irmaaExceeded ? "rgba(139,44,44,0.3)" : "rgba(42,125,79,0.3)"}`,
+                            background: (irmaa.tier > 0) ? "var(--red-l)" : "var(--green-l)",
+                            border: `1px solid ${(irmaa.tier > 0) ? "rgba(139,44,44,0.3)" : "rgba(42,125,79,0.3)"}`,
                             display: "flex", alignItems: "center", gap: "12px",
                         }},
-                            React.createElement("span", { style: { fontSize: "1.3rem" } }, results.irmaaExceeded ? "\u26A0\uFE0F" : "\u2705"),
+                            React.createElement("span", { style: { fontSize: "1.3rem" } }, (irmaa.tier > 0) ? "\u26A0\uFE0F" : "\u2705"),
                             React.createElement("div", null,
-                                React.createElement("div", { style: { fontSize: "0.78rem", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: results.irmaaExceeded ? "var(--red)" : "var(--green)", marginBottom: "2px" } },
-                                    results.irmaaExceeded ? "IRMAA Surcharge Triggered" : "Below IRMAA Threshold"),
+                                React.createElement("div", { style: { fontSize: "0.78rem", fontWeight: 700, textTransform: "uppercase", letterSpacing: "0.06em", color: (irmaa.tier > 0) ? "var(--red)" : "var(--green)", marginBottom: "2px" } },
+                                    (irmaa.tier > 0) ? `Medicare Surcharge (IRMAA) Tier ${irmaa.tier}` : "Below the Medicare Surcharge (IRMAA)"),
                                 React.createElement("div", { style: { fontSize: "0.82rem", color: "var(--navy)" } },
-                                    results.irmaaExceeded
-                                        ? `MAGI of ${fmt(results.agi)} exceeds the ${fmt(results.irmaaThreshold)} threshold — Medicare Part B/D surcharges apply.`
-                                        : `${fmt(results.irmaaRoom)} of room before IRMAA kicks in at ${fmt(results.irmaaThreshold)} MAGI.`)))),
+                                    (irmaa.tier > 0)
+                                        ? `Income of ${fmt(results.agi)} ${irmaa.people > 0 ? `adds about ${fmt(irmaa.surcharge)} to ${taxYear + 2} Medicare premiums${irmaa.people > 1 ? " for the two of you" : ""}` : `would raise Medicare premiums, but you won\u2019t be on Medicare in ${taxYear + 2}`}.${irmaa.nextThreshold ? ` ${fmt(irmaa.room)} of room before the next tier at ${fmt(irmaa.nextThreshold)}.` : ""}`
+                                        : `${fmt(irmaa.room)} of room before premiums rise at ${fmt(irmaa.firstThreshold)} of income.`),
+                                React.createElement("div", { style: { fontSize: "0.75rem", color: "var(--muted)", marginTop: "3px" } },
+                                    `${taxYear} income sets ${taxYear + 2} premiums. Those tiers aren\u2019t published yet, so this uses the ${irmaa.tableYear} ones.`))))),
+                React.createElement("div", { className: "card results-card" },
+                    React.createElement("div", { className: "card-header" },
+                        React.createElement("span", { className: "card-icon" }, "\uD83D\uDD0D"),
+                        React.createElement("h2", null, "How Much Should You Convert?")),
+                    React.createElement("div", { className: "card-body" },
+                        React.createElement("label", { className: "later-rate" },
+                            "If you don\u2019t convert, what tax rate would this money face later?",
+                            React.createElement("input", { type: "number", min: "0", max: "60", step: "1", value: laterRate, onChange: e => setLaterRate(e.target.value) }),
+                            "% federal and state combined"),
+                        React.createElement("div", { className: "best-box" },
+                            React.createElement("div", null,
+                                React.createElement("div", { className: "best-label" }, `Best ${taxYear} conversion at that rate`),
+                                React.createElement("div", { className: "conversion-amount" }, fmt(best.amount))),
+                            React.createElement("div", { className: "best-text" }, best.amount > 0
+                                ? `It costs ${fmt(best.cost)} (${pct(best.rate)} of the amount) and saves about ${fmt(best.saving)} compared with paying ${pct(laterRateNum, 0)} later.${best.atBalanceLimit ? " That is everything you can convert after your RMD." : ""}${best.atSearchLimit ? " The search stops there; enter your account balance for a real limit." : ""}${best.nearMedicareTier ? " It stops right at a Medicare premium threshold, so convert a few thousand less to leave room for income you didn\u2019t expect." : ""}`
+                                : canConvert === 0 ? "There is nothing left to convert after this year\u2019s RMD."
+                                : `No amount costs less than ${pct(laterRateNum, 0)} overall, so converting this year wouldn\u2019t save tax at that rate.`),
+                            best.amount > 0 && Math.round(best.amount) !== Math.round(inputs.roth) && React.createElement("button", { className: "savebar-btn primary", onClick: () => setRoth(String(Math.floor(best.amount))) }, "Use this amount")),
+                        ladder.length > 0 && React.createElement("div", { className: "cost-scroll" },
+                            React.createElement("table", { className: "cost-table" },
+                                React.createElement("thead", null, React.createElement("tr", null,
+                                    ["Conversion", "Federal", "Alabama", "Medicare", "Cost of this slice", "Total so far", "What changes"].map(h => React.createElement("th", { key: h, scope: "col" }, h)))),
+                                React.createElement("tbody", null, ladder.map(row => React.createElement("tr", { key: row.from, className: inputs.roth > row.from && inputs.roth <= row.to ? "current" : "" },
+                                    React.createElement("td", null, `${fmt(row.from)} \u2013 ${fmt(row.to)}`),
+                                    React.createElement("td", null, fmt(row.federal)),
+                                    React.createElement("td", null, fmt(row.alabama)),
+                                    React.createElement("td", null, row.medicare > 0 ? fmt(row.medicare) : "\u2014"),
+                                    React.createElement("td", { className: `rate ${row.rate < laterRateNum ? "under" : "over"}` }, `${pct(row.rate)}${row.rate < laterRateNum ? " \u2713" : ""}`),
+                                    React.createElement("td", null, fmt(row.totalCost)),
+                                    React.createElement("td", null, row.notes.join(" \u00B7 "))))))),
+                        React.createElement("p", { className: "plain-note" },
+                            `Each row is the real cost of that slice of conversion, starting from none. \u2713 marks slices that cost less than your later rate.${inputs.roth > 0 ? " The shaded row holds the amount you entered." : ""} Medicare is one year of higher premiums, paid in ${taxYear + 2}. This assumes the tax is paid from other savings, and leaves out investment growth. It is a planning estimate, not tax advice.`))),
                 React.createElement("div", { className: "card state-tax-card" },
                     React.createElement("div", { className: "card-header" },
                         React.createElement("span", { className: "card-icon" }, "\uD83C\uDFDB\uFE0F"),
                         React.createElement("h2", null, "Alabama State Income Tax"),
-                        React.createElement("span", { className: "al-flag" }, `AL · ${results.isMFJ ? "MFJ" : "Single"} · Age ${ageNum || 79}`)),
+                        React.createElement("span", { className: "al-flag" }, `AL · ${statusLabel} · ${taxYear}`)),
                     React.createElement("div", { className: "card-body" },
                         React.createElement("div", { className: "al-grid" },
                             React.createElement("div", { className: "stat-box" },
                                 React.createElement("div", { className: "stat-label" }, "Alabama AGI"),
-                                React.createElement("div", { className: "stat-value" }, fmt(results.alAGI)),
+                                React.createElement("div", { className: "stat-value" }, fmt(al.alAGI)),
                                 React.createElement("div", { className: "stat-sub" }, "SS exempt \u00B7 Pension exempt")),
                             React.createElement("div", { className: "stat-box" },
                                 React.createElement("div", { className: "stat-label" }, "Age-65 Retirement Exclusion"),
-                                React.createElement("div", { className: "stat-value" }, fmt(results.alRMDExclusion)),
-                                React.createElement("div", { className: "stat-sub" }, "Applied to RMD / IRA income")),
+                                React.createElement("div", { className: "stat-value" }, fmt(al.exclusion)),
+                                React.createElement("div", { className: "stat-sub" }, "Up to $6,000 a person, on RMDs and conversions")),
                             React.createElement("div", { className: "stat-box" },
                                 React.createElement("div", { className: "stat-label" }, "AL Standard Ded. + Exemption"),
-                                React.createElement("div", { className: "stat-value" }, fmt(results.alStdDed + results.alPersonalExemption)),
+                                React.createElement("div", { className: "stat-value" }, fmt(al.stdDeduction + al.exemption)),
                                 React.createElement("div", { className: "stat-sub" },
-                                    fmt(results.alStdDed),
-                                    ` std + ${fmt(results.alPersonalExemption)} personal`)),
+                                    fmt(al.stdDeduction),
+                                    ` std + ${fmt(al.exemption)} personal`)),
                             React.createElement("div", { className: "stat-box" },
                                 React.createElement("div", { className: "stat-label" }, "Federal Tax Deduction"),
-                                React.createElement("div", { className: "stat-value" }, fmt(results.taxOwed)),
-                                React.createElement("div", { className: "stat-sub" }, "AL uniquely allows this deduction")),
+                                React.createElement("div", { className: "stat-value" }, fmt(al.federalTaxDeduction)),
+                                React.createElement("div", { className: "stat-sub" }, "Alabama lets you deduct federal income tax")),
                             React.createElement("div", { className: "stat-box" },
                                 React.createElement("div", { className: "stat-label" }, "AL Taxable Income"),
-                                React.createElement("div", { className: "stat-value" }, fmt(results.alTaxableIncome)),
+                                React.createElement("div", { className: "stat-value" }, fmt(al.taxableIncome)),
                                 React.createElement("div", { className: "stat-sub" }, "After all AL deductions")),
                             React.createElement("div", { className: "stat-box positive" },
                                 React.createElement("div", { className: "stat-label" }, "Alabama Tax Owed"),
-                                React.createElement("div", { className: "stat-value" }, fmt(results.alTax)),
+                                React.createElement("div", { className: "stat-value" }, fmt(al.tax)),
                                 React.createElement("div", { className: "stat-sub" }, "2% / 4% / 5% brackets"))),
                         React.createElement("div", { className: "al-waterfall" },
                             inputs.wages > 0 && React.createElement("div", { className: "wf-row" },
@@ -1223,36 +976,38 @@ function RothPlanner() {
                                 React.createElement("span", { className: "wf-value" }, fmt(inputs.dividends + inputs.capGains + inputs.interest))),
                             React.createElement("div", { className: "wf-row" },
                                 React.createElement("span", { className: "wf-label" },
-                                    "Taxable RMD (after QCD) ",
-                                    React.createElement("span", { className: "wf-note" }, results.is65Plus ? "(\u2212$6k age-65 exclusion)" : "(no exclusion — under 65)")),
-                                React.createElement("span", { className: "wf-value" }, fmt(Math.max(0, results.taxableRMD - results.alRMDExclusion)))),
+                                    "Taxable RMD (after QCD)"),
+                                React.createElement("span", { className: "wf-value" }, fmt(results.taxableRMD))),
                             inputs.roth > 0 && React.createElement("div", { className: "wf-row roth-row" },
                                 React.createElement("span", { className: "wf-label" }, "Roth Conversion"),
                                 React.createElement("span", { className: "wf-value" }, fmt(inputs.roth))),
                             inputs.k1Income > 0 && React.createElement("div", { className: "wf-row" },
                                 React.createElement("span", { className: "wf-label" }, "K-1 Business Income ", React.createElement("span", { className: "wf-note" }, "(taxable in AL, no QBI deduction in AL)")),
                                 React.createElement("span", { className: "wf-value" }, fmt(inputs.k1Income))),
+                            al.exclusion > 0 && React.createElement("div", { className: "wf-row" },
+                                React.createElement("span", { className: "wf-label" }, "Age-65 Retirement Exclusion"),
+                                React.createElement("span", { className: "wf-value deduct" }, "\u2212 ", fmt(al.exclusion))),
                             React.createElement("div", { className: "wf-row total" },
                                 React.createElement("span", { className: "wf-label" }, "= Alabama AGI"),
-                                React.createElement("span", { className: "wf-value" }, fmt(results.alAGI))),
+                                React.createElement("span", { className: "wf-value" }, fmt(al.alAGI))),
                             React.createElement("div", { className: "wf-row" },
                                 React.createElement("span", { className: "wf-label" }, "AL Standard Deduction"),
                                 React.createElement("span", { className: "wf-value deduct" },
                                     "\u2212 ",
-                                    fmt(results.alStdDed))),
+                                    fmt(al.stdDeduction))),
                             React.createElement("div", { className: "wf-row" },
-                                React.createElement("span", { className: "wf-label" }, `Personal Exemption (${results.isMFJ ? "MFJ" : "Single"})`),
+                                React.createElement("span", { className: "wf-label" }, `Personal Exemption (${statusLabel})`),
                                 React.createElement("span", { className: "wf-value deduct" },
                                     "\u2212 ",
-                                    fmt(results.alPersonalExemption))),
+                                    fmt(al.exemption))),
                             React.createElement("div", { className: "wf-row" },
-                                React.createElement("span", { className: "wf-label" }, "Federal Taxes Paid (AL deduction)"),
+                                React.createElement("span", { className: "wf-label" }, "Federal Income Tax (AL deduction)"),
                                 React.createElement("span", { className: "wf-value deduct" },
                                     "\u2212 ",
-                                    fmt(results.taxOwed))),
+                                    fmt(al.federalTaxDeduction))),
                             React.createElement("div", { className: "wf-row total" },
                                 React.createElement("span", { className: "wf-label" }, "= Alabama Taxable Income"),
-                                React.createElement("span", { className: "wf-value" }, fmt(results.alTaxableIncome)))),
+                                React.createElement("span", { className: "wf-value" }, fmt(al.taxableIncome)))),
                         React.createElement("div", { className: "combined-banner", style: { marginTop: "20px" } },
                             React.createElement("div", { className: "combined-item" },
                                 React.createElement("div", { className: "combined-label" }, "Federal Tax"),
@@ -1260,7 +1015,7 @@ function RothPlanner() {
                             React.createElement("div", { className: "combined-divider" }),
                             React.createElement("div", { className: "combined-item" },
                                 React.createElement("div", { className: "combined-label" }, "Alabama Tax"),
-                                React.createElement("div", { className: "combined-value" }, fmt(results.alTax))),
+                                React.createElement("div", { className: "combined-value" }, fmt(al.tax))),
                             React.createElement("div", { className: "combined-divider" }),
                             React.createElement("div", { className: "combined-item" },
                                 React.createElement("div", { className: "combined-label" }, "Total Tax Burden"),
@@ -1270,101 +1025,57 @@ function RothPlanner() {
                                 React.createElement("div", { className: "combined-label" }, "Combined Eff. Rate"),
                                 React.createElement("div", { className: "combined-value" },
                                     (results.combinedEffRate * 100).toFixed(1),
-                                    "%")))))),
+                                    "%"))))),
             React.createElement("div", { className: "card state-tax-card" },
                 React.createElement("div", { className: "card-header" },
                     React.createElement("span", { className: "card-icon" }, "\uD83D\uDCC5"),
                     React.createElement("h2", null, "Estimated Quarterly Tax Payments"),
-                    React.createElement("span", { className: "al-flag", style: {background: "#2a5298"} }, "2026 \u00B7 IRS Safe Harbor")),
+                    React.createElement("span", { className: "al-flag", style: {background: "#2a5298"} }, `${taxYear} \u00B7 Safe Harbor`)),
                 React.createElement("div", { className: "card-body" },
-                    !results.needsEstimatedTax
-                        ? React.createElement("div", { style: {padding: "20px", textAlign: "center", color: "var(--gold2)", fontSize: "1rem"} },
-                            "\u2713 No estimated tax required \u2014 total combined tax is under $1,000.")
+                    est.annual <= 0
+                        ? React.createElement("div", { style: {padding: "20px", textAlign: "center", color: "var(--green)", fontSize: "1rem"} },
+                            "\u2713 No estimated payments needed on these figures.")
                         : React.createElement(React.Fragment, null,
-
-                            /* ── Safe Harbor Summary Row ── */
                             React.createElement("div", { className: "al-grid", style: {marginBottom: "24px"} },
                                 React.createElement("div", { className: "stat-box" },
-                                    React.createElement("div", { className: "stat-label" }, "Federal Tax (Annual)"),
-                                    React.createElement("div", { className: "stat-value" }, fmt(results.taxOwed)),
-                                    React.createElement("div", { className: "stat-sub" }, "Pay to IRS via Direct Pay or EFTPS")),
+                                    React.createElement("div", { className: "stat-label" }, "Federal Per Quarter"),
+                                    React.createElement("div", { className: "stat-value" }, fmt(est.federal.quarterly)),
+                                    React.createElement("div", { className: "stat-sub" }, "Pay the IRS by Direct Pay or EFTPS")),
                                 React.createElement("div", { className: "stat-box" },
-                                    React.createElement("div", { className: "stat-label" }, "Alabama Tax (Annual)"),
-                                    React.createElement("div", { className: "stat-value" }, fmt(results.alTax)),
-                                    React.createElement("div", { className: "stat-sub" }, "Pay to AL DOR — separate from federal")),
+                                    React.createElement("div", { className: "stat-label" }, "Alabama Per Quarter"),
+                                    React.createElement("div", { className: "stat-value" }, fmt(est.alabama.quarterly)),
+                                    React.createElement("div", { className: "stat-sub" }, "Pay Alabama separately")),
                                 React.createElement("div", { className: "stat-box highlight" },
-                                    React.createElement("div", { className: "stat-label" }, "Recommended Per Quarter"),
-                                    React.createElement("div", { className: "stat-value" }, fmt(results.recommendedQuarterly)),
-                                    React.createElement("div", { className: "stat-sub" },
-                                        results.priorTotalTax > 0
-                                            ? (results.agi > 150000 ? "Lesser of 90% current or 110% prior year (AGI > $150k)" : "Lesser of 90% current or 100% prior year")
-                                            : "90% of current year ÷ 4"))),
-
-                            /* ── Four Quarter Payment Cards ── */
-                            React.createElement("div", { style: {display: "grid", gridTemplateColumns: "repeat(2, 1fr)", gap: "16px", marginBottom: "24px"} },
-                                ...[
-                                    { q: "Q1", due: "April 15, 2026",    period: "Jan 1 – Mar 31" },
-                                    { q: "Q2", due: "June 16, 2026",     period: "Apr 1 – May 31" },
-                                    { q: "Q3", due: "September 15, 2026",period: "Jun 1 – Aug 31" },
-                                    { q: "Q4", due: "January 15, 2027",  period: "Sep 1 – Dec 31" },
-                                ].map(({ q, due, period }) =>
-                                    React.createElement("div", { key: q, style: {
-                                        background: "rgba(13,31,60,0.6)",
-                                        border: "1px solid rgba(201,168,76,0.25)",
-                                        borderRadius: "12px",
-                                        padding: "16px 20px",
-                                    }},
+                                    React.createElement("div", { className: "stat-label" }, "Total Per Quarter"),
+                                    React.createElement("div", { className: "stat-value" }, fmt(est.quarterly)),
+                                    React.createElement("div", { className: "stat-sub" }, "Before any tax withheld"))),
+                            React.createElement("div", { style: {display: "grid", gridTemplateColumns: "repeat(auto-fit, minmax(300px, 1fr))", gap: "16px", marginBottom: "24px"} },
+                                ["Jan 1 \u2013 Mar 31", "Apr 1 \u2013 May 31", "Jun 1 \u2013 Aug 31", "Sep 1 \u2013 Dec 31"].map((period, i) =>
+                                    React.createElement("div", { key: period, style: { background: "var(--navy2)", borderRadius: "12px", padding: "16px 20px" } },
                                         React.createElement("div", { style: {display: "flex", justifyContent: "space-between", alignItems: "flex-start", marginBottom: "12px"} },
                                             React.createElement("div", null,
-                                                React.createElement("div", { style: {fontFamily: "'Playfair Display', serif", fontSize: "1.25rem", fontWeight: 700, color: "#fff"} }, q),
-                                                React.createElement("div", { style: {fontSize: "0.72rem", color: "rgba(255,255,255,0.45)", marginTop: "2px"} }, period)),
+                                                React.createElement("div", { style: {fontFamily: "'Playfair Display', serif", fontSize: "1.25rem", fontWeight: 700, color: "#fff"} }, `Q${i + 1}`),
+                                                React.createElement("div", { style: {fontSize: "0.75rem", color: "rgba(255,255,255,0.7)", marginTop: "2px"} }, period)),
                                             React.createElement("div", { style: {textAlign: "right"} },
-                                                React.createElement("div", { style: {fontSize: "0.7rem", textTransform: "uppercase", letterSpacing: "0.06em", color: "rgba(255,255,255,0.45)"} }, "Due"),
-                                                React.createElement("div", { style: {fontSize: "0.85rem", color: "var(--gold2)", fontWeight: 600} }, due))),
-                                        React.createElement("div", { style: {borderTop: "1px solid rgba(255,255,255,0.08)", paddingTop: "12px"} },
-                                            React.createElement("div", { style: {display: "flex", justifyContent: "space-between", marginBottom: "6px"} },
-                                                React.createElement("span", { style: {fontSize: "0.8rem", color: "rgba(255,255,255,0.55)"} }, "Federal (IRS)"),
-                                                React.createElement("span", { style: {fontSize: "0.85rem", color: "#fff", fontWeight: 500} }, fmt(results.taxOwed / 4))),
-                                            React.createElement("div", { style: {display: "flex", justifyContent: "space-between", marginBottom: "10px"} },
-                                                React.createElement("span", { style: {fontSize: "0.8rem", color: "rgba(255,255,255,0.55)"} }, "Alabama (AL DOR)"),
-                                                React.createElement("span", { style: {fontSize: "0.85rem", color: "#fff", fontWeight: 500} }, fmt(results.alTax / 4))),
-                                            React.createElement("div", { style: {
-                                                display: "flex", justifyContent: "space-between",
-                                                borderTop: "1px solid rgba(201,168,76,0.3)", paddingTop: "8px"
-                                            }},
-                                                React.createElement("span", { style: {fontSize: "0.82rem", color: "rgba(255,255,255,0.7)", fontWeight: 600} }, "Total Due"),
-                                                React.createElement("span", { style: {fontSize: "1.05rem", color: "var(--gold2)", fontWeight: 700} }, fmt(results.recommendedQuarterly))))))),
-
-                            /* ── Safe Harbor Method Detail ── */
+                                                React.createElement("div", { style: {fontSize: "0.75rem", color: "rgba(255,255,255,0.7)"} }, "Due"),
+                                                React.createElement("div", { style: {fontSize: "0.85rem", color: "var(--gold2)", fontWeight: 600} }, DUE_DATES[taxYear][i]))),
+                                        [["Federal (IRS)", est.federal.quarterly], ["Alabama", est.alabama.quarterly], ["Total due", est.quarterly]].map(([label, amount]) =>
+                                            React.createElement("div", { key: label, style: {display: "flex", justifyContent: "space-between", padding: "4px 0", fontSize: "0.88rem", color: "#fff", fontWeight: label === "Total due" ? 700 : 400} },
+                                                React.createElement("span", null, label),
+                                                React.createElement("span", null, fmt(amount))))))),
                             React.createElement("div", { className: "al-waterfall" },
-                                React.createElement("div", { className: "wf-row" },
-                                    React.createElement("span", { className: "wf-label" }, "Federal Tax"),
-                                    React.createElement("span", { className: "wf-value" }, fmt(results.taxOwed))),
-                                React.createElement("div", { className: "wf-row" },
-                                    React.createElement("span", { className: "wf-label" }, "Alabama Tax"),
-                                    React.createElement("span", { className: "wf-value" }, fmt(results.alTax))),
+                                [["Federal", est.federal, 1000], ["Alabama", est.alabama, 500]].map(([label, t, min]) =>
+                                    React.createElement("div", { key: label, className: "wf-row" },
+                                        React.createElement("span", { className: "wf-label" }, `${label} for the year `,
+                                            React.createElement("span", { className: "wf-note" }, !t.needed ? `(under ${fmt(min)} owed, nothing due)`
+                                                : t.priorTest === null ? "(90% of this year\u2019s tax; enter last year\u2019s to see if it\u2019s less)"
+                                                : `(lesser of 90% of this year, ${fmt(t.currentTest)}, and ${Math.round(t.priorRate * 100)}% of last year, ${fmt(t.priorTest)})`)),
+                                        React.createElement("span", { className: "wf-value" }, fmt(t.annual)))),
                                 React.createElement("div", { className: "wf-row total" },
-                                    React.createElement("span", { className: "wf-label" }, "= Total Annual Tax"),
-                                    React.createElement("span", { className: "wf-value" }, fmt(results.combinedTax))),
-                                React.createElement("div", { className: "wf-row" },
-                                    React.createElement("span", { className: "wf-label" }, "90% Current Year (safe harbor option A)"),
-                                    React.createElement("span", { className: "wf-value" }, fmt(results.currentYearMethod))),
-                                results.priorTotalTax > 0
-                                    ? React.createElement("div", { className: "wf-row" },
-                                        React.createElement("span", { className: "wf-label" },
-                                            results.agi > 150000 ? "\u00D7 110% Prior Year safe harbor (AGI > $150k)" : "\u00D7 100% Prior Year safe harbor"),
-                                        React.createElement("span", { className: "wf-value" }, fmt(results.safeHarborAnnual)))
-                                    : React.createElement("div", { className: "wf-row" },
-                                        React.createElement("span", { className: "wf-label" }, "Prior Year Method — enter prior year tax above to unlock"),
-                                        React.createElement("span", { className: "wf-value zero" }, "—")),
-                                React.createElement("div", { className: "wf-row total" },
-                                    React.createElement("span", { className: "wf-label" }, "= Recommended Annual (lesser method)"),
-                                    React.createElement("span", { className: "wf-value" }, fmt(results.recommendedAnnual))),
-                                React.createElement("div", { className: "wf-row" },
-                                    React.createElement("span", { className: "wf-label" }, "\u00F7 4 = Each Quarterly Payment"),
-                                    React.createElement("span", { className: "wf-value" }, fmt(results.recommendedQuarterly))))))),
-
-            React.createElement("p", { className: "footnote" }, "Federal 2026 (Rev. Proc. 2025-32): Single std ded $16,100 / MFJ $32,200 \u00B7 Over-65 extra $2,050 (single) / $1,650 (MFJ per spouse) \u00B7 OBBB senior ded up to $6,000, phases out above $75k (single) / $150k (MFJ) \u00B7 QBI (\u00A7199A): 20% of K-1 income, single phases $197,300\u2013$272,300 / MFJ $394,600\u2013$544,600 \u00B7 Alabama: SS & govt pension exempt \u00B7 $6,000 age-65 RMD exclusion \u00B7 Federal taxes deductible in AL \u00B7 AL MFJ brackets: 2%/$1k / 4%/$6k / 5%+ \u00B7 Safe harbor: 90% current or 100%/110% prior year \u00B7 Not tax advice \u2014 consult a CPA."))));
+                                    React.createElement("span", { className: "wf-label" }, "= Total for the year"),
+                                    React.createElement("span", { className: "wf-value" }, fmt(est.annual)))),
+                            React.createElement("p", { className: "plain-note" }, "Tax withheld from a pension, Social Security or an IRA counts toward these amounts. Paying them avoids an underpayment penalty; any remaining tax is still due in April.")))),
+            React.createElement("p", { className: "footnote" }, `Federal figures are the IRS\u2019s published ${taxYear} amounts. Alabama: Social Security and defined-benefit pensions exempt, $6,000 of other retirement income excluded for each person 65 or older, federal income tax deductible. The couple\u2019s exclusion assumes both of you have retirement income of your own. The standard deduction is always used; itemizing, credits and alternative minimum tax are left out. Planning estimates only, not tax advice.`))));
 }
 ReactDOM.render(React.createElement(RothPlanner), document.getElementById('root'));
 
